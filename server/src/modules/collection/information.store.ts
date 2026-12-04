@@ -89,12 +89,33 @@ const mapFeedRow = (row: Record<string, unknown>, tags: StoredTopicTag[] = []) =
   personalizedScore: Number(row.personalized_score ?? 0)
 });
 
-const feedbackJoin = 'LEFT JOIN information_feedback feedback_row ON feedback_row.item_id = information_items.id';
+/**
+ * 个性化偏好分：按 source / keyword 预聚合反馈，避免逐行相关子查询。
+ * 旧写法每行都要对 information_feedback ⋈ information_items 做两次聚合，
+ * sort=personalized 需要给全部行算分才能排序，3439 条时接口稳定 7 秒以上。
+ * 派生表只聚合一次，复杂度从 O(N×M) 降到 O(N+M)，排序与分值与旧写法完全一致。
+ */
+const feedbackPreferenceJoin = `
+  LEFT JOIN (
+    SELECT source_item.source AS grp,
+      AVG(CASE source_feedback.value WHEN 'helpful' THEN 0.15 WHEN 'irrelevant' THEN -0.2 WHEN 'duplicate' THEN -0.1 ELSE 0 END) AS score
+    FROM information_feedback source_feedback
+    JOIN information_items source_item ON source_item.id = source_feedback.item_id
+    GROUP BY source_item.source
+  ) source_pref ON source_pref.grp = information_items.source
+  LEFT JOIN (
+    SELECT keyword_item.keyword AS grp,
+      AVG(CASE keyword_feedback.value WHEN 'helpful' THEN 0.15 WHEN 'irrelevant' THEN -0.2 WHEN 'duplicate' THEN -0.1 ELSE 0 END) AS score
+    FROM information_feedback keyword_feedback
+    JOIN information_items keyword_item ON keyword_item.id = keyword_feedback.item_id
+    GROUP BY keyword_item.keyword
+  ) keyword_pref ON keyword_pref.grp = information_items.keyword`;
+const feedbackJoin = 'LEFT JOIN information_feedback feedback_row ON feedback_row.item_id = information_items.id' + feedbackPreferenceJoin;
 const feedbackSelect = `information_items.*, feedback_row.value AS feedback,
   (information_items.importance_score * 0.55 + information_items.relevance_score * 0.45
     + CASE feedback_row.value WHEN 'helpful' THEN 0.4 WHEN 'irrelevant' THEN -0.5 WHEN 'duplicate' THEN -0.7 ELSE 0 END
-    + COALESCE((SELECT AVG(CASE source_feedback.value WHEN 'helpful' THEN 0.15 WHEN 'irrelevant' THEN -0.2 WHEN 'duplicate' THEN -0.1 ELSE 0 END) FROM information_feedback source_feedback JOIN information_items source_item ON source_item.id = source_feedback.item_id WHERE source_item.source = information_items.source), 0)
-    + COALESCE((SELECT AVG(CASE keyword_feedback.value WHEN 'helpful' THEN 0.15 WHEN 'irrelevant' THEN -0.2 WHEN 'duplicate' THEN -0.1 ELSE 0 END) FROM information_feedback keyword_feedback JOIN information_items keyword_item ON keyword_item.id = keyword_feedback.item_id WHERE keyword_item.keyword = information_items.keyword), 0)
+    + COALESCE(source_pref.score, 0)
+    + COALESCE(keyword_pref.score, 0)
   ) AS personalized_score`;
 
 export const informationStore = {
